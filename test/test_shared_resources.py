@@ -132,3 +132,16 @@ def test_runtime_code_does_not_embed_large_static_strings() -> None:
                 assert len(node.value) < 250, (
                     f"{filename.relative_to(source_root)}:{node.lineno}: move substantial static content to share/"
                 )
+
+
+def test_stylesheet_holds_the_generated_syntax_rules() -> None:
+    """Highlighted tokens carry classes; the stylesheet must colour them for both schemes."""
+    import syntax_css
+
+    import cpdocs.rendering.common
+
+    stylesheet = syntax_css.STYLESHEET.read_text(encoding="utf-8")
+    assert syntax_css.current(stylesheet) == syntax_css.generate()
+    assert cpdocs.rendering.common._SYNTAX_STYLES == (syntax_css.LIGHT_STYLE, syntax_css.DARK_STYLE)
+    assert cpdocs.rendering.common._styled_token_classes() == syntax_css.styled_classes()
+    assert 'html[data-theme="dark"] .tok-k' in stylesheet

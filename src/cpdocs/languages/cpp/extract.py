@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import textwrap
 
 import cpdocs.contract
 import cpdocs.filesystem
@@ -147,13 +148,129 @@ def _paragraph_text(node: dict[str, object]) -> str:
     return re.sub(r"\s+", " ", "".join(pieces)).strip()
 
 
+def _paragraph_lines(node: dict[str, object]) -> list[tuple[int | None, str]]:
+    """The source lines of a paragraph with their line numbers, each as written after the comment marker."""
+
+    lines: list[tuple[int | None, str]] = []
+    previous_line: int | None = None
+    for child in node.get("inner", []) if isinstance(node.get("inner"), list) else []:
+        if not isinstance(child, dict):
+            continue
+        kind = child.get("kind")
+        if kind == "TextComment":
+            piece = str(child.get("text", ""))
+        elif kind == "HTMLStartTagComment":
+            piece = f"<{child.get('name', '')}" + ("/>" if child.get("selfClosing") else ">")
+        elif kind == "HTMLEndTagComment":
+            piece = f"</{child.get('name', '')}>"
+        else:
+            continue
+        line = _comment_line(child)
+        if lines and (line is None or line == previous_line):
+            lines[-1] = (lines[-1][0], lines[-1][1] + piece)
+        else:
+            lines.append((line, piece))
+        if line is not None:
+            previous_line = line
+    return lines
+
+
+_CODE_FENCE = re.compile(r"\s*(?P<fence>`{3,}|~{3,})(?P<info>.*)")
+
+
+def _fence_opening(text: str) -> str | None:
+    """The fence that ``text`` opens, or None; a backtick fence has no backtick after it."""
+
+    match = _CODE_FENCE.fullmatch(text)
+    if match is None or (match["fence"][0] == "`" and "`" in match["info"]):
+        return None
+    return match["fence"]
+
+
+_BLOCK_LINE = re.compile(r"\s*(?:#{1,6}\s+\S|(?:[-*+]|\d{1,9}[.)])\s+\S)")
+
+
+def _structured_lines(lines: list[str]) -> str:
+    """Prose lines as one paragraph, or as written when one of them is a heading or a list item."""
+
+    if not any(_BLOCK_LINE.match(line) for line in lines):
+        return re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return textwrap.dedent("\n".join(line.rstrip() for line in lines)).strip("\n")
+
+
+def _fence_closes(text: str, fence: str) -> bool:
+    stripped = text.strip()
+    return len(stripped) >= len(fence) and set(stripped) == {fence[0]}
+
+
+def _verbatim_block(node: dict[str, object]) -> str:
+    """A ``@code`` or ``@verbatim`` block as a fenced code block; ``@code`` holds C-family code."""
+
+    children = node.get("inner")
+    lines = [
+        str(child.get("text", ""))
+        for child in (children if isinstance(children, list) else [])
+        if isinstance(child, dict) and child.get("kind") == "VerbatimBlockLineComment"
+    ]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    language = "cpp" if node.get("name") == "code" else ""
+    return "\n".join([f"~~~~{language}", *textwrap.dedent("\n".join(lines)).splitlines(), "~~~~"])
+
+
 def _comment_text(node: dict[str, object]) -> str:
+    """Rebuild the text of a documentation comment.
+
+    Clang gives one paragraph per block of lines and drops the blank lines between them. Prose
+    paragraphs are joined into one line each, except those with a heading or a list item, whose
+    lines the renderer needs as written. A fenced code block is a run of source lines that may
+    span several Clang paragraphs: its lines are kept as written, without their common indentation,
+    and the blank lines between its paragraphs are restored from the line numbers.
+    """
+
     paragraphs: list[str] = []
+    fence: str | None = None
+    code: list[str] = []
+    code_line: int | None = None
+
+    def fenced(current: dict[str, object]) -> None:
+        """Add a paragraph whose lines matter: one with a heading, a list item or part of a code block."""
+
+        nonlocal fence, code, code_line
+        prose: list[str] = []
+
+        def flush() -> None:
+            text = _structured_lines(prose)
+            if text:
+                paragraphs.append(text)
+            prose.clear()
+
+        for number, text in _paragraph_lines(current):
+            if fence is None:
+                fence = _fence_opening(text)
+                if fence is None:
+                    prose.append(text)
+                    continue
+                flush()
+                code = [text.rstrip()]
+            else:
+                if number is not None and code_line is not None:
+                    code.extend([""] * max(0, number - code_line - 1))
+                code.append(text.rstrip())
+                if _fence_closes(text, fence):
+                    paragraphs.append(textwrap.dedent("\n".join(code)))
+                    fence = None
+            code_line = number
+        flush()
 
     def flatten(current: dict[str, object]) -> str:
         kind = str(current.get("kind", ""))
         if kind == "ParagraphComment":
             return _paragraph_text(current)
+        if kind == "VerbatimBlockComment" and current.get("name") in {"code", "verbatim"}:
+            return _verbatim_block(current)
         text = current.get("text")
         if isinstance(text, str):
             return text.strip()
@@ -186,9 +303,17 @@ def _comment_text(node: dict[str, object]) -> str:
         for child in children:
             if not isinstance(child, dict):
                 continue
+            if child.get("kind") == "ParagraphComment" and (
+                fence is not None
+                or any(_fence_opening(text) or _BLOCK_LINE.match(text) for _line, text in _paragraph_lines(child))
+            ):
+                fenced(child)
+                continue
             value = flatten(child)
             if value:
                 paragraphs.append(value)
+    if fence is not None:
+        paragraphs.append(textwrap.dedent("\n".join(code)))
     return "\n\n".join(paragraphs)
 
 

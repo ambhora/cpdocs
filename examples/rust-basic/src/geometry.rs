@@ -14,6 +14,13 @@ pub struct Vector3 {
 }
 
 /// Return the dot product of two vectors.
+///
+/// ```
+/// use rust_geometry::geometry::{Vector3, dot};
+///
+/// let x = Vector3 { x: 1.0, y: 0.0, z: 0.0 };
+/// assert_eq!(dot(x, x), 1.0);
+/// ```
 pub fn dot(lhs: Vector3, rhs: Vector3) -> f64 {
     lhs.x * rhs.x + lhs.y * rhs.y + lhs.z * rhs.z
 }

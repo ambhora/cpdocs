@@ -22,6 +22,7 @@ import posixpath
 import re
 import secrets
 import shutil
+import textwrap
 import typing
 
 import markdown_it
@@ -34,7 +35,9 @@ import cpdocs.rendering.common
 import cpdocs.resources
 
 _INLINE_DOCUMENTATION = re.compile(
-    r"`(?P<code>[^`]+)`"
+    # A shortcut reference link around code, the form of a rustdoc link to an item: [`name`].
+    r"\[`(?P<reference>[^`]+)`\](?![\[(])"
+    r"|`(?P<code>[^`]+)`"
     r"|\*\*(?P<strong>[^*\n]+?)\*\*"
     r"|\[(?P<label>[^\]]+)\]\((?P<href>[^)]+)\)"
     r"|@projectdocs(?:\{(?P<project_path>[^}]+)\})?"
@@ -449,7 +452,9 @@ def _inline_documentation(text: str, link: _EntityLinker = _no_entity_links) -> 
     position = 0
     for match in _INLINE_DOCUMENTATION.finditer(text):
         result.append(html.escape(text[position : match.start()]))
-        if match.group("code") is not None:
+        if match.group("reference") is not None:
+            result.append(_code_reference(match.group("reference"), link))
+        elif match.group("code") is not None:
             result.append(_code_reference(match.group("code"), link))
         elif match.group("strong") is not None:
             result.append(f"<strong>{html.escape(match.group('strong'))}</strong>")
@@ -472,10 +477,6 @@ def _inline_documentation(text: str, link: _EntityLinker = _no_entity_links) -> 
 
 _FIELD_COMMANDS = r"tparam|param|returns?|throws?"
 _DOCUMENTATION_FIELD = re.compile(rf"@(?P<command>{_FIELD_COMMANDS})\b\s*(?P<rest>.*)", re.DOTALL)
-# Clang gives each field a paragraph of its own; a docstring or a Rust comment comes as written, where
-# consecutive fields are lines of one block. A line that starts with a command therefore starts a
-# paragraph too, or the first field would swallow the rest. One that only names a command stays prose.
-_DOCUMENTATION_PARAGRAPH_BREAK = re.compile(rf"\n\s*\n|\n(?=[ \t]*@(?:{_FIELD_COMMANDS})\b)")
 _FIELD_TITLES = {"tparam": "Template parameters", "param": "Parameters", "return": "Returns", "throws": "Throws"}
 
 
@@ -513,29 +514,274 @@ def _field_entries(command: str, entries: list[tuple[str, str]], link: _EntityLi
     )
 
 
-def _documentation_description(text: str, link: _EntityLinker = _no_entity_links) -> str:
+_CODE_FENCE = re.compile(r"(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>.*?)[ \t]*")
+
+
+def _documentation_segments(text: str) -> list[tuple[str | None, str]]:
+    """Split documentation into prose and fenced code blocks, in order.
+
+    A prose segment is ``(None, text)``. A code segment is ``(info, content)``, where ``info`` is the
+    text after the opening fence. A fence is a line of three or more backticks or tildes; the block
+    ends at a line of at least as many of the same character, or at the end of the comment. The indentation of the opening fence is removed from every line of the
+    block, so a block inside an indented docstring keeps only its own indentation.
+    """
+
+    segments: list[tuple[str | None, str]] = []
+    prose: list[str] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        opening = _CODE_FENCE.fullmatch(lines[index])
+        # A backtick in the info string means the line is prose with inline code, as in CommonMark.
+        if opening is None or (opening["fence"][0] == "`" and "`" in opening["info"]):
+            prose.append(lines[index])
+            index += 1
+            continue
+        fence = opening["fence"]
+        closing = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+        indent = len(opening["indent"])
+        content: list[str] = []
+        index += 1
+        while index < len(lines) and closing.fullmatch(lines[index]) is None:
+            line = lines[index]
+            content.append(line[min(indent, len(line) - len(line.lstrip(" \t"))) :])
+            index += 1
+        index += 1
+        if prose:
+            segments.append((None, "\n".join(prose)))
+            prose = []
+        segments.append((opening["info"], "\n".join(content)))
+    if prose:
+        segments.append((None, "\n".join(prose)))
+    return segments
+
+
+_CODE_BLOCK_LANGUAGES = {
+    "c": "c",
+    "cpp": "cpp",
+    "c++": "cpp",
+    "cxx": "cpp",
+    "cc": "cpp",
+    "cuda": "cuda",
+    "hip": "hip",
+    "fortran": "fortran",
+    "f90": "fortran",
+    "python": "python",
+    "py": "python",
+    "rust": "rust",
+    "rs": "rust",
+}
+# The words rustdoc accepts on a fence that still holds Rust code.
+_RUSTDOC_ATTRIBUTE = re.compile(
+    r"rust|no_run|ignore(?:-\S+)?|should_panic|compile_fail|standalone_crate|test_harness|edition\d{4}|E\d{4}"
+)
+
+
+def _rustdoc_visible_lines(content: str) -> str:
+    """Drop the lines rustdoc hides from an example: ``#`` alone or followed by a space; ``##`` shows ``#``."""
+
+    visible: list[str] = []
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if stripped == "#" or stripped.startswith("# "):
+            continue
+        if stripped.startswith("##"):
+            line = line[: len(line) - len(stripped)] + stripped[1:]
+        visible.append(line)
+    return "\n".join(visible)
+
+
+def _code_block(info: str, content: str, language: str) -> str:
+    """Render a fenced code block of a comment written in ``language``.
+
+    The first word of the info string names the language of the block; an unknown or missing name
+    gives plain text. In a Rust comment the rustdoc rules apply instead: a fence without a language,
+    or with only rustdoc attributes such as ``no_run``, holds Rust, and hidden lines are left out.
+    """
+
+    words = [word for word in re.split(r"[,\s]+", info.strip()) if word]
+    if language == "rust" and all(_RUSTDOC_ATTRIBUTE.fullmatch(word) for word in words):
+        code_language = "rust"
+        content = _rustdoc_visible_lines(content)
+    else:
+        code_language = _CODE_BLOCK_LANGUAGES.get(words[0].lower(), "") if words else ""
+    # The highlighter shows a final line without a newline as two lines, so every line gets one.
+    lines = "\n".join(cpdocs.rendering.common._highlight_source_lines(content + "\n", code_language))
+    return f'<pre class="api-code"><code class="language-{code_language or "text"}">{lines}</code></pre>'
+
+
+_HEADING_LINE = re.compile(r"[ \t]*(?P<marks>#{1,6})[ \t]+(?P<title>.*?)(?:[ \t]+#+)?[ \t]*")
+_LIST_ITEM_LINE = re.compile(r"(?P<indent>[ \t]*)(?:(?P<bullet>[-*+])|(?P<number>\d{1,9})[.)])[ \t]+(?P<text>\S.*)")
+# Clang gives each field a paragraph of its own; a docstring or a Rust comment comes as written, where
+# consecutive fields are lines of one block. A line that starts with a command therefore starts a
+# paragraph too, or the first field would swallow the rest. One that only names a command stays prose.
+_FIELD_LINE = re.compile(rf"[ \t]*@(?:{_FIELD_COMMANDS})\b")
+
+
+@dataclasses.dataclass
+class _DocumentationList:
+    """A bullet or numbered list of a comment; an item holds its text and the lists nested in it."""
+
+    ordered: bool
+    start: int
+    items: list[tuple[str, list[_DocumentationList]]] = dataclasses.field(default_factory=list)
+
+
+def _indentation(line: str) -> int:
+    return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+
+
+def _list_block(lines: list[str], index: int) -> tuple[_DocumentationList, int]:
+    """Read the list that starts at ``lines[index]``; return it and the index of the line after it.
+
+    An item runs over the lines that follow it until the next item, a heading, a field or a blank
+    line. A blank line ends the list unless an item or an indented line follows it. An item indented
+    by two or more columns relative to the one before it starts a list nested in that item. A
+    change between bullets and numbers at the outermost level starts a new list.
+    """
+
+    first = _LIST_ITEM_LINE.fullmatch(lines[index])
+    assert first is not None
+    base = _indentation(lines[index])
+    ordered = first["number"] is not None
+    # Every entry is the indentation, kind and number of an item and the lines of its text.
+    entries: list[tuple[int, bool, int, list[str]]] = []
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            following = next((value for value in lines[index:] if value.strip()), None)
+            if following is None or not (_LIST_ITEM_LINE.fullmatch(following) or _indentation(following) > base):
+                break
+            index += 1
+            continue
+        item = _LIST_ITEM_LINE.fullmatch(line)
+        if item is not None:
+            indent = _indentation(line)
+            numbered = item["number"] is not None
+            if entries and indent <= base and numbered != ordered:
+                break
+            entries.append((indent, numbered, int(item["number"] or 1), [item["text"].strip()]))
+        elif _HEADING_LINE.fullmatch(line) or _FIELD_LINE.match(line):
+            break
+        else:
+            entries[-1][3].append(line.strip())
+        index += 1
+
+    root = _DocumentationList(ordered=ordered, start=entries[0][2])
+    stack: list[tuple[int, _DocumentationList]] = [(base, root)]
+    for indent, numbered, number, text in entries:
+        while len(stack) > 1 and indent < stack[-1][0]:
+            stack.pop()
+        level, current = stack[-1]
+        if indent >= level + 2 and current.items:
+            nested = _DocumentationList(ordered=numbered, start=number)
+            current.items[-1][1].append(nested)
+            stack.append((indent, nested))
+            current = nested
+        current.items.append((" ".join(text), []))
+    return root, index
+
+
+def _prose_blocks(text: str) -> list[tuple[str, typing.Any]]:
+    """Split comment prose into its blocks, in order.
+
+    A block is ``("paragraph", text)``, ``("heading", (level, title))`` for a line of one to six
+    ``#`` and a title, or ``("list", list)``. Paragraphs end at a blank line and at a line that
+    starts a field. A bullet starts a list anywhere; a number starts one at the start of a block,
+    or inside a paragraph when it is 1, so that a wrapped line beginning with a number stays prose.
+    """
+
+    blocks: list[tuple[str, typing.Any]] = []
+    paragraph: list[str] = []
+
+    def flush() -> None:
+        if paragraph:
+            blocks.append(("paragraph", "\n".join(paragraph)))
+            paragraph.clear()
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            flush()
+            index += 1
+            continue
+        heading = _HEADING_LINE.fullmatch(line)
+        if heading is not None:
+            flush()
+            blocks.append(("heading", (len(heading["marks"]), heading["title"])))
+            index += 1
+            continue
+        if _FIELD_LINE.match(line):
+            flush()
+            paragraph.append(line)
+            index += 1
+            continue
+        item = _LIST_ITEM_LINE.fullmatch(line)
+        if item is not None and (item["bullet"] is not None or not paragraph or item["number"] == "1"):
+            flush()
+            block, index = _list_block(lines, index)
+            blocks.append(("list", block))
+            continue
+        paragraph.append(line)
+        index += 1
+    flush()
+    return blocks
+
+
+def _documentation_list(block: _DocumentationList, link: _EntityLinker) -> str:
+    tag = "ol" if block.ordered else "ul"
+    start = f' start="{block.start}"' if block.ordered and block.start != 1 else ""
+    items = "".join(
+        f"<li>{_inline_documentation(text, link)}{''.join(_documentation_list(nested, link) for nested in children)}</li>"
+        for text, children in block.items
+    )
+    return f'<{tag} class="api-doc-list"{start}>{items}</{tag}>'
+
+
+def _documentation_description(text: str, link: _EntityLinker = _no_entity_links, language: str = "") -> str:
     """Render documentation prose, followed by its parameter, return and exception fields.
+
+    The prose is a sequence of paragraphs, headings, lists and fenced code blocks; see
+    ``_prose_blocks`` and ``_documentation_segments``.
 
     Paragraphs of the form ``@tparam NAME text``, ``@param NAME text``, ``@return text`` and
     ``@throws TYPE text`` are collected, wherever they appear, into titled lists after the prose. A
     field starts at a line that starts with its command and runs to the next field or blank line.
+    Fenced code blocks stay where they are in the prose and keep their lines; ``language`` is the
+    language of the documented entity, which decides how a fence without a language is read.
     """
 
     paragraphs: list[str] = []
     fields: dict[str, list[tuple[str, str]]] = {}
-    for block in _DOCUMENTATION_PARAGRAPH_BREAK.split(text.strip()):
-        paragraph = block.strip()
-        if not paragraph or paragraph.startswith("CPDOCS-API-RELATES-TO:"):
+    for info, segment in _documentation_segments(textwrap.dedent(text).strip("\n")):
+        if info is not None:
+            paragraphs.append(_code_block(info, segment, language))
             continue
-        # Doc-comment line wrapping is not semantically significant.  Keep explicit Markdown-like
-        # inline syntax intact while presenting the prose as a normal paragraph.
-        normalized = " ".join(line.strip() for line in paragraph.splitlines())
-        field = _documentation_field(normalized)
-        if field is None:
-            paragraphs.append(f"<p>{_inline_documentation(normalized, link)}</p>")
-            continue
-        command, name, description = field
-        fields.setdefault(command, []).append((name, description))
+        for kind, value in _prose_blocks(segment):
+            if kind == "heading":
+                level, title = value
+                paragraphs.append(
+                    f'<p class="api-doc-heading api-doc-heading-{level}" role="heading" aria-level="{min(6, level + 3)}">'
+                    f"{_inline_documentation(title, link)}</p>"
+                )
+                continue
+            if kind == "list":
+                paragraphs.append(_documentation_list(value, link))
+                continue
+            paragraph = value.strip()
+            if paragraph.startswith("CPDOCS-API-RELATES-TO:"):
+                continue
+            # Doc-comment line wrapping is not semantically significant.  Keep explicit Markdown-like
+            # inline syntax intact while presenting the prose as a normal paragraph.
+            normalized = " ".join(line.strip() for line in paragraph.splitlines())
+            field = _documentation_field(normalized)
+            if field is None:
+                paragraphs.append(f"<p>{_inline_documentation(normalized, link)}</p>")
+                continue
+            command, name, description = field
+            fields.setdefault(command, []).append((name, description))
     for command in ("tparam", "param", "return", "throws"):
         entries = fields.get(command)
         if not entries:
@@ -550,7 +796,9 @@ def _documentation_description(text: str, link: _EntityLinker = _no_entity_links
 
 def _documentation(entity: cpdocs.model.ApiEntity, graph: cpdocs.model.ApiGraph, document: pathlib.Path) -> str:
     _, related = cpdocs.rendering.common._documentation_blocks(entity, graph)
-    description = _documentation_description(entity.documentation, _entity_linker(entity, graph, document))
+    description = _documentation_description(
+        entity.documentation, _entity_linker(entity, graph, document), entity.language
+    )
     if not description and not related:
         description = '<p class="api-undocumented">No API documentation has been provided.</p>'
     if not related:

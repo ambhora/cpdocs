@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import pathlib
 import re
@@ -180,6 +181,271 @@ def test_a_field_named_in_a_sentence_stays_prose() -> None:
     rendered = cpdocs.rendering.html._documentation_description("Write @param and @return\nin a sentence.")
 
     assert rendered == "<p>Write @param and @return in a sentence.</p>"
+
+
+def test_cpp_comments_keep_code_blocks(tmp_path: pathlib.Path) -> None:
+    clang = shutil.which("clang++") or shutil.which("clang")
+    if clang is None:
+        pytest.skip("Clang is required for the semantic API backend")
+
+    include = tmp_path / "include"
+    include.mkdir()
+    (include / "demo.hpp").write_text(
+        """namespace demo {
+/// Run it,
+/// wrapped.
+/// ```cpp
+/// std::vector<int> v;
+///
+///
+/// if (v.empty()) {
+///     run(v);
+/// }
+/// ```
+/// After
+/// the block.
+///
+/// @param value Input.
+void fenced(int value);
+
+/// Run it.
+///
+/// # Notes
+/// Values:
+/// - one,
+///   wrapped
+///   1. nested<int>
+/// - two
+///
+/// Plain
+/// prose.
+void listed();
+
+/// Run it.
+///
+/// @code
+/// if (x) {
+///     y<int>();
+/// }
+/// @endcode
+void doxygen();
+}
+""",
+        encoding="utf-8",
+    )
+    graph = cpdocs.languages.cpp.extract.extract_clang_graph(
+        project="demo",
+        version="main",
+        project_root=tmp_path,
+        language="cpp",
+        api_roots=[include],
+        parse=cpdocs.contract.ParseOptions(
+            standard="c++20", include=(), system_include=(), define=(), flags=(), compile_database=None
+        ),
+        feature_set="default",
+        clang_executable=clang,
+        work_directory=tmp_path / "work",
+    )
+
+    fenced = graph.entities[cpdocs.model.stable_entity_id("cpp", "function", "demo::fenced")].documentation
+    assert fenced == (
+        "Run it, wrapped.\n\n"
+        "```cpp\nstd::vector<int> v;\n\n\nif (v.empty()) {\n    run(v);\n}\n```\n\n"
+        "After the block.\n\n@param value Input."
+    )
+    listed = graph.entities[cpdocs.model.stable_entity_id("cpp", "function", "demo::listed")].documentation
+    assert listed == "Run it.\n\n# Notes\nValues:\n- one,\n  wrapped\n  1. nested<int>\n- two\n\nPlain prose."
+    assert cpdocs.rendering.html._documentation_description(listed, language="cpp") == (
+        "<p>Run it.</p>"
+        '<p class="api-doc-heading api-doc-heading-1" role="heading" aria-level="4">Notes</p>'
+        "<p>Values:</p>"
+        '<ul class="api-doc-list"><li>one, wrapped<ol class="api-doc-list"><li>nested&lt;int&gt;</li></ol></li>'
+        "<li>two</li></ul>"
+        "<p>Plain prose.</p>"
+    )
+    doxygen = graph.entities[cpdocs.model.stable_entity_id("cpp", "function", "demo::doxygen")].documentation
+    assert doxygen == "Run it.\n\n~~~~cpp\nif (x) {\n    y<int>();\n}\n~~~~"
+    assert _code_blocks(cpdocs.rendering.html._documentation_description(doxygen, language="cpp")) == [
+        ("cpp", "if (x) {\n    y<int>();\n}")
+    ]
+
+
+def test_python_docstrings_keep_code_blocks(tmp_path: pathlib.Path) -> None:
+    package = tmp_path / "src" / "demo"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        'def run():\n    """Run it.\n\n    ```python\n    if a:\n\n        b()\n    ```\n    """\n', encoding="utf-8"
+    )
+    graph = cpdocs.languages.python.extract.build_python_graph(
+        project_root=tmp_path, package_root=package, package="demo", version="main"
+    )
+
+    run = next(entity for entity in graph.entities.values() if entity.name == "run")
+    rendered = cpdocs.rendering.html._documentation_description(run.documentation, language="python")
+    assert _code_blocks(rendered) == [("python", "if a:\n \n    b()")]
+
+
+def _code_blocks(rendered: str) -> list[tuple[str, str]]:
+    """The language and the plain text of every code block in rendered documentation."""
+
+    blocks = re.findall(r'<pre class="api-code"><code class="language-([^"]*)">(.*?)</code></pre>', rendered, re.S)
+    return [(language, html.unescape(re.sub(r"<[^>]+>", "", content))) for language, content in blocks]
+
+
+def test_a_fenced_code_block_keeps_its_lines_and_blank_lines() -> None:
+    documentation = "Add.\n\n```cpp\nint a = 1;\n\nif (a < 2) {\n    a += 1;\n}\n```\nAfter."
+    rendered = cpdocs.rendering.html._documentation_description(documentation)
+
+    assert _code_blocks(rendered) == [("cpp", "int a = 1;\n \nif (a < 2) {\n    a += 1;\n}")]
+    assert rendered.startswith("<p>Add.</p><pre")
+    assert rendered.endswith("</pre><p>After.</p>")
+    assert "```" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("language", "info", "expected"),
+    [
+        ("rust", "", "rust"),
+        ("rust", "no_run", "rust"),
+        ("rust", "rust,should_panic", "rust"),
+        ("rust", "text", "text"),
+        ("rust", "python", "python"),
+        ("cpp", "", "text"),
+        ("cpp", "c++", "cpp"),
+        ("python", "py", "python"),
+        ("python", "console", "text"),
+    ],
+)
+def test_the_info_string_selects_the_language_of_a_code_block(language: str, info: str, expected: str) -> None:
+    rendered = cpdocs.rendering.html._documentation_description(f"```{info}\nx\n```", language=language)
+
+    assert _code_blocks(rendered) == [(expected, "x")]
+
+
+def test_a_rust_example_leaves_out_hidden_lines() -> None:
+    documentation = "```\n# use demo::run;\n#\nlet a = run();\n## shown\n#[derive(Debug)]\n```"
+    rendered = cpdocs.rendering.html._documentation_description(documentation, language="rust")
+
+    assert _code_blocks(rendered) == [("rust", "let a = run();\n# shown\n#[derive(Debug)]")]
+
+
+def test_hidden_line_rules_apply_only_to_rust_examples() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("```python\n# a comment\n```", language="rust")
+
+    assert _code_blocks(rendered) == [("python", "# a comment")]
+
+
+def test_a_code_block_is_not_read_as_prose_or_fields() -> None:
+    documentation = "```\n@param a `not code` **not strong**\n<script>alert(1)</script>\n```\n@param b Real."
+    rendered = cpdocs.rendering.html._documentation_description(documentation)
+
+    assert _code_blocks(rendered) == [("text", "@param a `not code` **not strong**\n<script>alert(1)</script>")]
+    assert "<script>" not in rendered
+    assert re.findall(r"<dt><code>(.*?)</code></dt>", rendered) == ["b"]
+
+
+def test_an_indented_or_tilde_fence_and_an_unclosed_fence() -> None:
+    indented = cpdocs.rendering.html._documentation_description("Text.\n\n    ~~~py\n    if a:\n        b()\n    ~~~")
+    unclosed = cpdocs.rendering.html._documentation_description("Text.\n```\nlast line")
+    longer = cpdocs.rendering.html._documentation_description("````\n```\ninner\n```\n````")
+
+    assert _code_blocks(indented) == [("python", "if a:\n    b()")]
+    assert _code_blocks(unclosed) == [("text", "last line")]
+    assert _code_blocks(longer) == [("text", "```\ninner\n```")]
+
+
+def test_inline_code_with_three_backticks_stays_prose() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("```not a fence``` in a sentence.")
+
+    assert "<pre" not in rendered
+
+
+def test_headings_are_rendered_without_changing_the_page_outline() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("Run it.\n\n# Examples\nText.\n### Deep `x` ###")
+
+    assert rendered == (
+        "<p>Run it.</p>"
+        '<p class="api-doc-heading api-doc-heading-1" role="heading" aria-level="4">Examples</p>'
+        "<p>Text.</p>"
+        '<p class="api-doc-heading api-doc-heading-3" role="heading" aria-level="6">Deep <code>x</code></p>'
+    )
+
+
+@pytest.mark.parametrize("line", ["#include <x>", "#[derive(Debug)]", "#", "####### seven"])
+def test_a_hash_without_a_title_is_not_a_heading(line: str) -> None:
+    assert "api-doc-heading" not in cpdocs.rendering.html._documentation_description(f"Text.\n\n{line}")
+
+
+def test_bullet_and_numbered_lists() -> None:
+    documentation = "Values:\n- one\n  wrapped\n- **two**\n\n- three\n\nAfter.\n\n3. c\n4) d"
+    rendered = cpdocs.rendering.html._documentation_description(documentation)
+
+    assert rendered == (
+        "<p>Values:</p>"
+        '<ul class="api-doc-list"><li>one wrapped</li><li><strong>two</strong></li><li>three</li></ul>'
+        "<p>After.</p>"
+        '<ol class="api-doc-list" start="3"><li>c</li><li>d</li></ol>'
+    )
+
+
+def test_nested_lists_follow_indentation() -> None:
+    documentation = "* a\n  1. a1\n  2. a2\n     - deep\n* b\n+ c"
+    rendered = cpdocs.rendering.html._documentation_description(documentation)
+
+    assert rendered == (
+        '<ul class="api-doc-list"><li>a'
+        '<ol class="api-doc-list"><li>a1</li><li>a2<ul class="api-doc-list"><li>deep</li></ul></li></ol>'
+        "</li><li>b</li><li>c</li></ul>"
+    )
+
+
+def test_an_indented_comment_keeps_its_list_flat() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("    - a\n    - b\n")
+
+    assert rendered == '<ul class="api-doc-list"><li>a</li><li>b</li></ul>'
+
+
+def test_a_change_of_list_kind_starts_a_new_list() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("- a\n1. b")
+
+    assert rendered == '<ul class="api-doc-list"><li>a</li></ul><ol class="api-doc-list"><li>b</li></ol>'
+
+
+@pytest.mark.parametrize(
+    "documentation",
+    [
+        "The result is\n2. or more.",
+        "A value of\n-1 means none.",
+        "**Strong** start.",
+        "*emphasis* start.",
+        "1.5 is used.",
+    ],
+)
+def test_prose_that_resembles_a_list_stays_prose(documentation: str) -> None:
+    assert "api-doc-list" not in cpdocs.rendering.html._documentation_description(documentation)
+
+
+def test_a_list_ends_at_a_field_and_fields_follow_a_list() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("- a\n- b\n@param x One.\n\n# Notes\n- c")
+
+    assert rendered.startswith('<ul class="api-doc-list"><li>a</li><li>b</li></ul><p class="api-doc-heading')
+    assert re.findall(r"<dt><code>(.*?)</code></dt>", rendered) == ["x"]
+    assert rendered.count("<ul") == 2
+
+
+def test_a_code_block_between_list_items() -> None:
+    rendered = cpdocs.rendering.html._documentation_description("- a\n```\n- not an item\n```\n- b")
+
+    assert rendered.count("<ul") == 2
+    assert _code_blocks(rendered) == [("text", "- not an item")]
+
+
+def test_a_rustdoc_item_link_has_no_brackets() -> None:
+    rendered = cpdocs.rendering.html._documentation_description(
+        "See [`Generator`], [`a`](https://example.org) and [text]."
+    )
+
+    assert rendered == ('<p>See <code>Generator</code>, <a href="https://example.org">`a`</a> and [text].</p>')
 
 
 def test_consecutive_python_fields_render_like_separate_ones(tmp_path: pathlib.Path) -> None:
@@ -451,7 +717,8 @@ def test_renderer_generates_standalone_code_oriented_html_site(tmp_path: pathlib
     assert "groups the public API declared in this scope" in nested_namespace_page
     source_page = (site / "_sources" / "dice" / "version.hpp" / "index.html").read_text(encoding="utf-8")
     assert 'class="language-cpp"' in source_page
-    assert "style=" in source_page or "cpdocs-syntax-keyword" in source_page
+    assert '<span class="tok-' in source_page
+    assert "style=" not in source_page
     home_page = (site / "index.html").read_text(encoding="utf-8")
     assert "projectdocs:" not in home_page
     assert 'href="../../../../../blog/"' in home_page

@@ -16,6 +16,8 @@ try:
     import pygments
     import pygments.formatters
     import pygments.lexers
+    import pygments.styles
+    import pygments.token
 except ImportError:  # pragma: no cover - optional dependency in some bootstrap environments
     highlight = None
     lex = None
@@ -393,20 +395,39 @@ def _fallback_token_html(kind: str, value: str) -> str:
     return f'<span class="cpdocs-syntax-{kind}">{escaped}</span>'
 
 
-def _token_style(formatter: pygments.formatters.HtmlFormatter, token_type) -> str:
-    style = formatter.style.style_for_token(token_type)
-    values: list[str] = []
-    if style.get("color"):
-        values.append(f"color: #{style['color']}")
-    if style.get("bgcolor"):
-        values.append(f"background-color: #{style['bgcolor']}")
-    if style.get("bold"):
-        values.append("font-weight: bold")
-    if style.get("italic"):
-        values.append("font-style: italic")
-    if style.get("underline"):
-        values.append("text-decoration: underline")
-    return "; ".join(values)
+def _styled_token_classes() -> frozenset[str]:
+    """The short Pygments token names that the stylesheet gives a style in either colour scheme."""
+
+    names: set[str] = set()
+    for style_name in _SYNTAX_STYLES:
+        style = pygments.styles.get_style_by_name(style_name)
+        for token_type, name in pygments.token.STANDARD_TYPES.items():
+            token_style = style.style_for_token(token_type)
+            if name and any(token_style[key] for key in ("color", "bgcolor", "bold", "italic", "underline")):
+                names.add(name)
+    return frozenset(names)
+
+
+# The Pygments styles of the light and the dark scheme; tools/syntax_css.py writes their colours into
+# the stylesheet.
+_SYNTAX_STYLES = ("friendly", "github-dark")
+_STYLED_TOKEN_CLASSES: frozenset[str] | None = None
+
+
+def _token_class(token_type) -> str:
+    """The class of a highlighted token, or "" for a token no scheme styles.
+
+    Colours are not written into the page: a token carries ``tok-`` and the short Pygments name of
+    its type, and the stylesheet colours it for the scheme the reader has chosen.
+    """
+
+    global _STYLED_TOKEN_CLASSES
+    if _STYLED_TOKEN_CLASSES is None:
+        _STYLED_TOKEN_CLASSES = _styled_token_classes()
+    while token_type not in pygments.token.STANDARD_TYPES:
+        token_type = token_type.parent
+    name = pygments.token.STANDARD_TYPES[token_type]
+    return f"tok-{name}" if name in _STYLED_TOKEN_CLASSES else ""
 
 
 def _highlight_source_lines(content: str, language: str) -> list[str]:
@@ -427,16 +448,15 @@ def _highlight_source_lines(content: str, language: str) -> list[str]:
     if lexer is None:
         return [html.escape(value) or " " for value in content.splitlines()]
 
-    formatter = pygments.formatters.HtmlFormatter(noclasses=True, style="friendly")
     rendered: list[list[str]] = [[]]
     for token_type, value in pygments.lex(content, lexer):
-        style = _token_style(formatter, token_type)
+        token_class = _token_class(token_type)
         parts = value.split("\n")
         for index, part in enumerate(parts):
             if part:
                 escaped = html.escape(part)
-                if style:
-                    rendered[-1].append(f'<span style="{html.escape(style, quote=True)}">{escaped}</span>')
+                if token_class:
+                    rendered[-1].append(f'<span class="{token_class}">{escaped}</span>')
                 else:
                     rendered[-1].append(escaped)
             if index + 1 < len(parts):
@@ -534,7 +554,6 @@ def _highlight_declaration(
     if lexer is None:
         return html.escape(code)
 
-    formatter = pygments.formatters.HtmlFormatter(noclasses=True, style="friendly")
     values: list[str] = []
     tokens = list(pygments.lex(code, lexer))
     if tokens and tokens[-1][1] == "\n":
@@ -542,9 +561,9 @@ def _highlight_declaration(
     for token_type, value in tokens:
         if not value:
             continue
-        style = _token_style(formatter, token_type)
+        token_class = _token_class(token_type)
         escaped = html.escape(value)
-        token_html = f'<span style="{html.escape(style, quote=True)}">{escaped}</span>' if style else escaped
+        token_html = f'<span class="{token_class}">{escaped}</span>' if token_class else escaped
 
         stripped = value.strip()
         if stripped and re.fullmatch(r"[A-Za-z_]\w*", stripped):
